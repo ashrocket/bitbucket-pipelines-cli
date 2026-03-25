@@ -1,0 +1,659 @@
+#!/usr/bin/env python3
+import argparse
+import base64
+import curses
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import textwrap
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Optional
+
+API_ROOT = "https://api.bitbucket.org/2.0"
+DEFAULT_INTERVAL = 15
+DEFAULT_LIMIT = 20
+TERMINAL_RESULTS = {
+    "SUCCESSFUL",
+    "FAILED",
+    "ERROR",
+    "STOPPED",
+    "EXPIRED",
+    "CANCELLED",
+}
+ANSI = {
+    "reset": "\033[0m",
+    "bold": "\033[1m",
+    "dim": "\033[2m",
+    "green": "\033[32m",
+    "red": "\033[31m",
+    "yellow": "\033[33m",
+    "blue": "\033[34m",
+    "cyan": "\033[36m",
+}
+STATUS_COLOR = {
+    "SUCCESSFUL": "green",
+    "FAILED": "red",
+    "ERROR": "red",
+    "STOPPED": "yellow",
+    "EXPIRED": "yellow",
+    "CANCELLED": "yellow",
+    "IN_PROGRESS": "yellow",
+    "PENDING": "yellow",
+    "PAUSED": "yellow",
+    "COMPLETED": "blue",
+}
+
+
+class AppError(Exception):
+    pass
+
+
+@dataclass
+class RepoRef:
+    owner: str
+    name: str
+
+    @property
+    def slug(self) -> str:
+        return f"{self.owner}/{self.name}"
+
+
+@dataclass
+class PipelineSummary:
+    uuid: str
+    build_number: int
+    state: str
+    result: str
+    branch: str
+    commit: str
+    created_on: str
+    completed_on: Optional[str]
+    duration_seconds: Optional[int]
+    url: str
+
+
+@dataclass
+class PipelineStep:
+    name: str
+    state: str
+    result: str
+    started_on: Optional[str]
+    completed_on: Optional[str]
+    duration_seconds: Optional[int]
+
+
+@dataclass
+class PipelineDetail(PipelineSummary):
+    steps: list[PipelineStep]
+
+
+class BitbucketClient:
+    def __init__(self, repo: RepoRef, auth_token: str):
+        self.repo = repo
+        token_bytes = auth_token.strip().encode("utf-8")
+        self.authorization = "Basic " + base64.b64encode(token_bytes).decode("ascii")
+
+    def request_json(self, path_or_url: str):
+        url = path_or_url if path_or_url.startswith("http") else f"{API_ROOT}/repositories/{self.repo.slug}{path_or_url}"
+        request = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": self.authorization,
+                "Accept": "application/json",
+                "User-Agent": "bbpipe/1.0",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            message = body
+            try:
+                payload = json.loads(body)
+                message = payload.get("error", {}).get("message") or payload.get("error_description") or body
+            except json.JSONDecodeError:
+                pass
+            raise AppError(f"Bitbucket API error ({exc.code}): {message}") from exc
+        except urllib.error.URLError as exc:
+            raise AppError(f"Network error talking to Bitbucket: {exc.reason}") from exc
+
+    def list_pipelines(
+        self,
+        limit: int,
+        branch: Optional[str] = None,
+        state: Optional[str] = None,
+        result: Optional[str] = None,
+    ) -> list[PipelineSummary]:
+        per_page = min(max(limit * 3, 30), 100)
+        next_url = f"/pipelines/?sort=-created_on&pagelen={per_page}"
+        pipelines: list[PipelineSummary] = []
+
+        while next_url and len(pipelines) < limit:
+            payload = self.request_json(next_url)
+            for item in payload.get("values", []):
+                summary = pipeline_summary_from_api(self.repo, item)
+                if branch and summary.branch != branch:
+                    continue
+                if state and summary.state.upper() != state.upper():
+                    continue
+                if result and summary.result.upper() != result.upper():
+                    continue
+                pipelines.append(summary)
+                if len(pipelines) >= limit:
+                    break
+            next_url = payload.get("next")
+
+        return pipelines[:limit]
+
+    def latest_pipeline(self) -> PipelineSummary:
+        pipelines = self.list_pipelines(limit=1)
+        if not pipelines:
+            raise AppError(f"No pipelines found for {self.repo.slug}")
+        return pipelines[0]
+
+    def get_pipeline(self, build_number: Optional[int] = None) -> PipelineDetail:
+        target = self.latest_pipeline() if build_number is None else self.find_pipeline(build_number)
+        steps_payload = self.request_json(f"/pipelines/%7B{strip_braces(target.uuid)}%7D/steps/")
+        steps = [pipeline_step_from_api(item) for item in steps_payload.get("values", [])]
+        return PipelineDetail(**asdict(target), steps=steps)
+
+    def find_pipeline(self, build_number: int) -> PipelineSummary:
+        next_url = "/pipelines/?sort=-created_on&pagelen=100"
+        while next_url:
+            payload = self.request_json(next_url)
+            for item in payload.get("values", []):
+                if item.get("build_number") == build_number:
+                    return pipeline_summary_from_api(self.repo, item)
+            next_url = payload.get("next")
+        raise AppError(f"Pipeline #{build_number} not found for {self.repo.slug}")
+
+
+def strip_braces(value: str) -> str:
+    return value.replace("{", "").replace("}", "")
+
+
+def parse_iso8601(value: Optional[str]) -> Optional[dt.datetime]:
+    if not value:
+        return None
+    normalized = value.replace("Z", "+00:00")
+    try:
+        return dt.datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+
+
+def format_timestamp(value: Optional[str]) -> str:
+    parsed = parse_iso8601(value)
+    if not parsed:
+        return "-"
+    local = parsed.astimezone()
+    return local.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def seconds_between(start: Optional[str], end: Optional[str]) -> Optional[int]:
+    left = parse_iso8601(start)
+    right = parse_iso8601(end)
+    if not left or not right:
+        return None
+    return max(0, int((right - left).total_seconds()))
+
+
+def format_duration(seconds: Optional[int]) -> str:
+    if seconds is None:
+        return "-"
+    hours, remainder = divmod(seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours}h {minutes}m {secs}s"
+    if minutes:
+        return f"{minutes}m {secs}s"
+    return f"{secs}s"
+
+
+def pipeline_summary_from_api(repo: RepoRef, item: dict) -> PipelineSummary:
+    state = item.get("state", {}).get("name") or "UNKNOWN"
+    result = item.get("state", {}).get("result", {}).get("name") or state
+    created_on = item.get("created_on")
+    completed_on = item.get("completed_on")
+    return PipelineSummary(
+        uuid=item.get("uuid", ""),
+        build_number=item.get("build_number", 0),
+        state=state,
+        result=result,
+        branch=item.get("target", {}).get("ref_name") or "-",
+        commit=(item.get("target", {}).get("commit", {}).get("hash") or "")[:12] or "-",
+        created_on=created_on or "",
+        completed_on=completed_on,
+        duration_seconds=seconds_between(created_on, completed_on),
+        url=f"https://bitbucket.org/{repo.slug}/pipelines/results/{item.get('build_number', 0)}",
+    )
+
+
+def pipeline_step_from_api(item: dict) -> PipelineStep:
+    state = item.get("state", {}).get("name") or "UNKNOWN"
+    result = item.get("state", {}).get("result", {}).get("name") or state
+    started_on = item.get("started_on") or item.get("created_on")
+    completed_on = item.get("completed_on")
+    return PipelineStep(
+        name=item.get("name") or item.get("uuid") or "step",
+        state=state,
+        result=result,
+        started_on=started_on,
+        completed_on=completed_on,
+        duration_seconds=seconds_between(started_on, completed_on),
+    )
+
+
+def is_terminal(detail: PipelineDetail) -> bool:
+    return detail.result.upper() in TERMINAL_RESULTS or detail.state.upper() == "COMPLETED"
+
+
+def detect_repo_from_git() -> Optional[RepoRef]:
+    try:
+        completed = subprocess.run(
+            ["git", "config", "--get", "remote.origin.url"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return None
+    remote = completed.stdout.strip()
+    match = re.search(r"bitbucket\.org[:/]([^/]+)/([^/.]+)(?:\.git)?$", remote)
+    if not match:
+        return None
+    return RepoRef(match.group(1), match.group(2))
+
+
+def parse_repo(value: str) -> RepoRef:
+    cleaned = value.strip()
+    match = re.match(r"^(?:https://bitbucket\.org/)?([^/]+)/([^/.]+?)(?:\.git)?/?$", cleaned)
+    if not match:
+        raise AppError(f"Invalid repo value: {value}. Use owner/repo.")
+    return RepoRef(match.group(1), match.group(2))
+
+
+def resolve_repo(repo_arg: Optional[str]) -> RepoRef:
+    if repo_arg:
+        return parse_repo(repo_arg)
+    env_repo = os.environ.get("BB_REPO")
+    if env_repo:
+        return parse_repo(env_repo)
+    detected = detect_repo_from_git()
+    if detected:
+        return detected
+    raise AppError("Could not determine Bitbucket repo. Pass --repo owner/repo or run inside a git clone with a Bitbucket origin.")
+
+
+def resolve_auth_token(repo: RepoRef) -> tuple[str, Path]:
+    env_file = os.environ.get("BB_CLI_TOKEN_FILE")
+    candidates = []
+    if env_file:
+        candidates.append(Path(env_file).expanduser())
+    candidates.extend(
+        [
+            Path(f"~/.bb-cli-token-{repo.name}").expanduser(),
+            Path("~/.env/bb-cli-personal-token").expanduser(),
+            Path("~/.bb-cli-personal-token").expanduser(),
+            Path("~/.bb-cli-token").expanduser(),
+        ]
+    )
+
+    for path in candidates:
+        if path.is_file():
+            token = path.read_text(encoding="utf-8").strip()
+            if token:
+                return token, path
+    searched = ", ".join(str(path) for path in candidates)
+    raise AppError(f"No Bitbucket credential file found. Checked: {searched}")
+
+
+def colorize(text: str, status: str) -> str:
+    if not sys.stdout.isatty():
+        return text
+    color_name = STATUS_COLOR.get(status.upper())
+    if not color_name:
+        return text
+    return f"{ANSI[color_name]}{text}{ANSI['reset']}"
+
+
+def status_label(state: str, result: str) -> str:
+    if state.upper() == "COMPLETED":
+        return result.upper()
+    return state.upper()
+
+
+def truncate(value: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    if len(value) <= width:
+        return value
+    if width <= 1:
+        return value[:width]
+    return value[: width - 1] + "…"
+
+
+def terminal_width(default: int = 120) -> int:
+    return shutil.get_terminal_size((default, 24)).columns
+
+
+def render_table(pipelines: list[PipelineSummary]) -> str:
+    width = terminal_width()
+    build_w = 7
+    status_w = 14
+    commit_w = 12
+    duration_w = 9
+    created_w = 19
+    branch_w = max(20, width - (build_w + status_w + commit_w + duration_w + created_w + 16))
+    header = f"{'Build':<{build_w}}  {'Status':<{status_w}}  {'Branch':<{branch_w}}  {'Commit':<{commit_w}}  {'Duration':<{duration_w}}  {'Created':<{created_w}}"
+    divider = "-" * min(len(header), width)
+    lines = [header, divider]
+    for pipeline in pipelines:
+        status = status_label(pipeline.state, pipeline.result)
+        status_text = colorize(f"{status:<{status_w}}", status)
+        line = (
+            f"{pipeline.build_number:<{build_w}}  "
+            f"{status_text}  "
+            f"{truncate(pipeline.branch, branch_w):<{branch_w}}  "
+            f"{pipeline.commit:<{commit_w}}  "
+            f"{format_duration(pipeline.duration_seconds):<{duration_w}}  "
+            f"{format_timestamp(pipeline.created_on):<{created_w}}"
+        )
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def render_pipeline_detail(detail: PipelineDetail) -> str:
+    status = status_label(detail.state, detail.result)
+    lines = [
+        f"Repo:        {detail.url.split('/pipelines/')[0].replace('https://bitbucket.org/', '')}",
+        f"Build:       #{detail.build_number}",
+        f"Status:      {status}",
+        f"Branch:      {detail.branch}",
+        f"Commit:      {detail.commit}",
+        f"Created:     {format_timestamp(detail.created_on)}",
+        f"Completed:   {format_timestamp(detail.completed_on)}",
+        f"Duration:    {format_duration(detail.duration_seconds)}",
+        f"URL:         {detail.url}",
+        "",
+        "Steps:",
+    ]
+    if not detail.steps:
+        lines.append("  (no step data returned)")
+    else:
+        for step in detail.steps:
+            step_status = status_label(step.state, step.result)
+            lines.append(
+                f"  - {step.name} [{step_status}] started {format_timestamp(step.started_on)} duration {format_duration(step.duration_seconds)}"
+            )
+    return "\n".join(lines)
+
+
+def print_json(data):
+    print(json.dumps(data, indent=2, sort_keys=True))
+
+
+def command_list(args, client: BitbucketClient):
+    pipelines = client.list_pipelines(args.limit, branch=args.branch, state=args.state, result=args.result)
+    if args.json:
+        print_json([asdict(item) for item in pipelines])
+        return
+    if not pipelines:
+        print(f"No pipelines found for {client.repo.slug}")
+        return
+    print(f"Recent pipelines for {client.repo.slug}")
+    print(render_table(pipelines))
+
+
+def command_show(args, client: BitbucketClient):
+    detail = client.get_pipeline(args.build_number)
+    if args.json:
+        print_json(asdict(detail))
+        return
+    print(render_pipeline_detail(detail))
+
+
+def command_watch(args, client: BitbucketClient):
+    while True:
+        detail = client.get_pipeline(args.build_number)
+        if sys.stdout.isatty():
+            print("\033[2J\033[H", end="")
+        print(render_pipeline_detail(detail))
+        if is_terminal(detail):
+            return
+        print(f"\nRefreshing in {args.interval}s... Ctrl+C to stop.")
+        time.sleep(args.interval)
+
+
+def safe_addstr(window, y: int, x: int, text: str, attr=0):
+    height, width = window.getmaxyx()
+    if y < 0 or y >= height or x >= width:
+        return
+    available = width - x - 1
+    if available <= 0:
+        return
+    window.addnstr(y, x, text, available, attr)
+
+
+def status_attr(label: str) -> int:
+    mapping = {
+        "SUCCESSFUL": 1,
+        "FAILED": 2,
+        "ERROR": 2,
+        "IN_PROGRESS": 3,
+        "PENDING": 3,
+        "STOPPED": 4,
+        "CANCELLED": 4,
+        "EXPIRED": 4,
+    }
+    pair = mapping.get(label.upper())
+    return curses.color_pair(pair) if pair else 0
+
+
+def prompt_line(stdscr, prompt: str, initial: str = "") -> str:
+    curses.echo()
+    curses.curs_set(1)
+    height, width = stdscr.getmaxyx()
+    stdscr.move(height - 1, 0)
+    stdscr.clrtoeol()
+    safe_addstr(stdscr, height - 1, 0, truncate(prompt, width - 1))
+    stdscr.refresh()
+    value = initial
+    try:
+        value = stdscr.getstr(height - 1, min(len(prompt), max(0, width - 1)), max(1, width - len(prompt) - 1)).decode("utf-8")
+    finally:
+        curses.noecho()
+        curses.curs_set(0)
+    return value.strip()
+
+
+def open_in_browser(url: str) -> str:
+    try:
+        subprocess.run(["open", url], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return f"Opened {url}"
+    except Exception as exc:
+        return f"Could not open browser: {exc}"
+
+
+def draw_tui(stdscr, repo_slug: str, pipelines: list[PipelineSummary], selected: int, detail: Optional[PipelineDetail], branch: str, watch_mode: bool, message: str, interval: int):
+    stdscr.erase()
+    height, width = stdscr.getmaxyx()
+    title = f"bbpipe explore  repo={repo_slug}  branch={branch or 'all'}  auto-refresh={'on' if watch_mode else 'off'}  interval={interval}s"
+    safe_addstr(stdscr, 0, 0, truncate(title, width - 1), curses.A_BOLD)
+    safe_addstr(stdscr, 1, 0, truncate("j/k or arrows move  r refresh  w toggle auto-refresh  b branch filter  o open in browser  q quit", width - 1), curses.A_DIM)
+
+    list_height = max(6, height // 2)
+    safe_addstr(stdscr, 3, 0, "Build   Status         Branch                          Commit       Duration   Created", curses.A_UNDERLINE)
+    row = 4
+    for index, pipeline in enumerate(pipelines[: max(0, list_height - 5)]):
+        status = status_label(pipeline.state, pipeline.result)
+        line = f"{pipeline.build_number:<7} {status:<14} {truncate(pipeline.branch, 30):<30} {pipeline.commit:<12} {format_duration(pipeline.duration_seconds):<9} {format_timestamp(pipeline.created_on)}"
+        attr = curses.A_REVERSE if index == selected else 0
+        attr |= status_attr(status)
+        safe_addstr(stdscr, row + index, 0, truncate(line, width - 1), attr)
+
+    detail_top = list_height + 1
+    safe_addstr(stdscr, detail_top, 0, "Details", curses.A_BOLD)
+    if not detail:
+        safe_addstr(stdscr, detail_top + 1, 0, truncate("No pipeline selected.", width - 1))
+    else:
+        detail_lines = [
+            f"Build #{detail.build_number}  {status_label(detail.state, detail.result)}  branch={detail.branch}  commit={detail.commit}",
+            f"Created {format_timestamp(detail.created_on)}  completed {format_timestamp(detail.completed_on)}  duration {format_duration(detail.duration_seconds)}",
+            f"URL {detail.url}",
+            "Steps:",
+        ]
+        for step in detail.steps:
+            detail_lines.append(f"  {step.name} [{status_label(step.state, step.result)}] duration {format_duration(step.duration_seconds)}")
+        current_row = detail_top + 1
+        for line in detail_lines:
+            for wrapped in textwrap.wrap(line, width=max(20, width - 1)) or [""]:
+                if current_row >= height - 2:
+                    break
+                safe_addstr(stdscr, current_row, 0, truncate(wrapped, width - 1))
+                current_row += 1
+            if current_row >= height - 2:
+                break
+
+    safe_addstr(stdscr, height - 1, 0, truncate(message, width - 1), curses.A_DIM)
+    stdscr.refresh()
+
+
+def command_explore(args, client: BitbucketClient):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise AppError("explore mode requires an interactive terminal")
+
+    def _run(stdscr):
+        curses.curs_set(0)
+        curses.use_default_colors()
+        curses.start_color()
+        curses.init_pair(1, curses.COLOR_GREEN, -1)
+        curses.init_pair(2, curses.COLOR_RED, -1)
+        curses.init_pair(3, curses.COLOR_YELLOW, -1)
+        curses.init_pair(4, curses.COLOR_CYAN, -1)
+        stdscr.timeout(1000)
+
+        branch = args.branch or ""
+        selected = 0
+        message = f"Loading pipelines for {client.repo.slug}"
+        pipelines: list[PipelineSummary] = []
+        detail: Optional[PipelineDetail] = None
+        last_refresh = 0.0
+        needs_refresh = True
+        watch_mode = True
+
+        while True:
+            now = time.monotonic()
+            if needs_refresh or (watch_mode and now - last_refresh >= args.interval):
+                try:
+                    pipelines = client.list_pipelines(args.limit, branch=branch or None, state=args.state, result=args.result)
+                    if selected >= len(pipelines):
+                        selected = max(0, len(pipelines) - 1)
+                    detail = client.get_pipeline(pipelines[selected].build_number) if pipelines else None
+                    last_refresh = now
+                    message = f"Loaded {len(pipelines)} pipeline(s) for {client.repo.slug} at {time.strftime('%H:%M:%S')}"
+                except Exception as exc:
+                    message = str(exc)
+                needs_refresh = False
+
+            draw_tui(stdscr, client.repo.slug, pipelines, selected, detail, branch, watch_mode, message, args.interval)
+            key = stdscr.getch()
+            if key == -1:
+                continue
+            if key in (ord("q"), 27):
+                break
+            if key in (curses.KEY_DOWN, ord("j")) and pipelines:
+                selected = min(len(pipelines) - 1, selected + 1)
+                detail = client.get_pipeline(pipelines[selected].build_number)
+                message = f"Selected #{pipelines[selected].build_number}"
+                continue
+            if key in (curses.KEY_UP, ord("k")) and pipelines:
+                selected = max(0, selected - 1)
+                detail = client.get_pipeline(pipelines[selected].build_number)
+                message = f"Selected #{pipelines[selected].build_number}"
+                continue
+            if key == ord("r"):
+                needs_refresh = True
+                message = "Refreshing..."
+                continue
+            if key == ord("w"):
+                watch_mode = not watch_mode
+                message = f"Auto-refresh {'enabled' if watch_mode else 'disabled'}"
+                continue
+            if key == ord("b"):
+                branch = prompt_line(stdscr, "Branch filter (blank for all): ", branch)
+                selected = 0
+                needs_refresh = True
+                message = f"Branch filter set to {branch or 'all'}"
+                continue
+            if key == ord("o") and detail:
+                message = open_in_browser(detail.url)
+                continue
+
+    curses.wrapper(_run)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="bbpipe",
+        description="Monitor and explore Bitbucket pipelines from the terminal.",
+    )
+    parser.add_argument("--repo", help="Bitbucket repo in owner/repo format. Defaults to BB_REPO or current git origin.")
+    parser.add_argument("--state", help="Filter by pipeline state, e.g. COMPLETED or IN_PROGRESS.")
+    parser.add_argument("--result", help="Filter by pipeline result, e.g. SUCCESSFUL or FAILED.")
+    parser.add_argument("--branch", help="Filter by branch name.")
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    list_parser = subparsers.add_parser("list", help="List recent pipelines")
+    list_parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT, help=f"Number of pipelines to show (default: {DEFAULT_LIMIT})")
+    list_parser.add_argument("--json", action="store_true", help="Emit JSON")
+    list_parser.set_defaults(func=command_list)
+
+    show_parser = subparsers.add_parser("show", help="Show one pipeline with step details")
+    show_parser.add_argument("build_number", nargs="?", type=int, help="Pipeline build number. Defaults to latest.")
+    show_parser.add_argument("--json", action="store_true", help="Emit JSON")
+    show_parser.set_defaults(func=command_show)
+
+    watch_parser = subparsers.add_parser("watch", help="Refresh a pipeline until it completes")
+    watch_parser.add_argument("build_number", nargs="?", type=int, help="Pipeline build number. Defaults to latest.")
+    watch_parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL, help=f"Refresh interval in seconds (default: {DEFAULT_INTERVAL})")
+    watch_parser.set_defaults(func=command_watch)
+
+    explore_parser = subparsers.add_parser("explore", help="Open an interactive explorer")
+    explore_parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT, help=f"How many pipelines to load into the explorer (default: {DEFAULT_LIMIT})")
+    explore_parser.add_argument("--interval", type=int, default=DEFAULT_INTERVAL, help=f"Auto-refresh interval in seconds (default: {DEFAULT_INTERVAL})")
+    explore_parser.set_defaults(func=command_explore)
+
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        repo = resolve_repo(args.repo)
+        token, token_path = resolve_auth_token(repo)
+        client = BitbucketClient(repo, token)
+        args.func(args, client)
+        return 0
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
+    except AppError as exc:
+        print(f"bbpipe: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
